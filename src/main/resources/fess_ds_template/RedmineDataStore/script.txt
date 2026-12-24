@@ -1,0 +1,5 @@
+url=redmine.url
+title=redmine.title
+content=redmine.content
+digest=redmine.content
+last_modified=redmine.updated
