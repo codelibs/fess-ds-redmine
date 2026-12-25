@@ -52,8 +52,8 @@ import org.codelibs.fess.util.ComponentUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
- * Indexes the issues and wiki pages of Redmine projects, with the users who may see them as the roles
- * of the documents.
+ * Indexes the issues and wiki pages of Redmine projects. The users who may see them are offered to the
+ * crawl script as {@code redmine.roles}.
  *
  * <p>
  * Every run is a full crawl. When anything cannot be read, {@code storeData} throws, so Fess keeps the
@@ -68,8 +68,6 @@ public class RedmineDataStore extends AbstractDataStore {
     protected static final String PROJECTS_PARAM = "projects";
     /** Which of {@code issues} and {@code wiki} are indexed. */
     protected static final String CONTENT_PARAM = "content";
-    /** Whether the roles come from Redmine. */
-    protected static final String PERMISSION_SYNC_PARAM = "permission_sync";
     /** What a user of Fess is called: {@code login} or {@code mail}. */
     protected static final String USER_NAME_PARAM = "user_name";
     /** Permissions added to every document. */
@@ -78,6 +76,9 @@ public class RedmineDataStore extends AbstractDataStore {
     protected static final String PUBLIC_PERMISSIONS_PARAM = "public_permissions";
 
     private static final String KEEP_EXPIRES_DOCS_PARAM = "keep_expires_docs";
+
+    /** The script value which holds the roles; the members are looked up only when a script refers to it. */
+    private static final String ROLES_VALUE = "redmine.roles";
 
     private static final String TYPE_ISSUE = "issue";
     private static final String TYPE_WIKI = "wiki";
@@ -96,17 +97,16 @@ public class RedmineDataStore extends AbstractDataStore {
 
     @Override
     public void store(final DataConfig config, final IndexUpdateCallback callback, final DataStoreParams initParamMap) {
-        final Map<String, String> params = config.getHandlerParameterMap();
         // The roles are part of the document ID, so a revoked user would keep the old documents until they expire.
-        if (isPermissionSync(params.get(PERMISSION_SYNC_PARAM)) && !params.containsKey(KEEP_EXPIRES_DOCS_PARAM)) {
+        if (usesRoles(config.getHandlerScriptMap()) && !config.getHandlerParameterMap().containsKey(KEEP_EXPIRES_DOCS_PARAM)) {
             initParamMap.put(KEEP_EXPIRES_DOCS_PARAM, Constants.FALSE);
         }
         super.store(config, callback, initParamMap);
     }
 
     /** The settings of one crawl. */
-    private record Settings(boolean issues, boolean wiki, boolean permissionSync, RedmineReaders.UserName userName,
-            List<String> defaultRoles, List<String> publicRoles, List<String> projects) {
+    private record Settings(boolean issues, boolean wiki, boolean useRoles, RedmineReaders.UserName userName, List<String> defaultRoles,
+            List<String> publicRoles, List<String> projects) {
     }
 
     /** What storing a document needs. */
@@ -121,7 +121,10 @@ public class RedmineDataStore extends AbstractDataStore {
     @Override
     protected void storeData(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap) {
-        final Settings settings = readSettings(paramMap);
+        final Settings settings = readSettings(paramMap, usesRoles(scriptMap));
+        if (settings.useRoles()) {
+            warnIfGuestRoles(settings, defaultDataMap);
+        }
         final RedmineClient client = createClient(paramMap);
         client.setAlive(() -> alive);
 
@@ -133,7 +136,7 @@ public class RedmineDataStore extends AbstractDataStore {
             throw new DataStoreException("Redmine lists no project for this API key.");
         }
         final Crawl crawl = new Crawl(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, settings,
-                settings.permissionSync() ? new RedmineReaders(client, settings.userName()) : null, new ArrayList<>());
+                settings.useRoles() ? new RedmineReaders(client, settings.userName()) : null, new ArrayList<>());
 
         final List<String> failed = new ArrayList<>();
         for (final String identifier : settings.projects().isEmpty() ? List.copyOf(projects.keySet()) : settings.projects()) {
@@ -173,6 +176,27 @@ public class RedmineDataStore extends AbstractDataStore {
         return new RedmineClient(paramMap);
     }
 
+    private static boolean usesRoles(final Map<String, String> scriptMap) {
+        return scriptMap.values().stream().anyMatch(value -> value != null && value.contains(ROLES_VALUE));
+    }
+
+    private static void warnIfGuestRoles(final Settings settings, final Map<String, Object> defaultDataMap) {
+        final Set<String> guestRoles = new LinkedHashSet<>(settings.defaultRoles());
+        guestRoles.addAll(getConfigRoles(defaultDataMap));
+        guestRoles.retainAll(ComponentUtil.getFessConfig().getSearchGuestRoleList());
+        if (!guestRoles.isEmpty()) {
+            logger.warn("{} holds the guest role(s) {}, so anonymous searches find every document. Remove "
+                    + "{role}guest from the Permissions of the crawl config (and from {}) to restrict the documents to the members "
+                    + "of their project.", ROLES_VALUE, guestRoles, DEFAULT_PERMISSIONS_PARAM);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> getConfigRoles(final Map<String, Object> defaultDataMap) {
+        return defaultDataMap.get(ComponentUtil.getFessConfig().getIndexFieldRole()) instanceof final List<?> roles ? (List<String>) roles
+                : List.of();
+    }
+
     private void checkAlive() {
         if (!alive) {
             throw new DataStoreException("The Redmine crawl was stopped.");
@@ -195,7 +219,7 @@ public class RedmineDataStore extends AbstractDataStore {
         final String identifier = node.path("identifier").asText();
         // first, so that no document is stored when the readers are unknown
         final Project project = new Project(id, identifier, node.path("is_public").asBoolean(false),
-                crawl.settings().permissionSync() ? crawl.readers().of(id) : null);
+                crawl.settings().useRoles() ? crawl.readers().of(id) : null);
         logger.info("Crawling the Redmine project {}.", identifier);
         if (issues) {
             // the listing of a project holds the issues of its subprojects unless they are excluded
@@ -240,13 +264,14 @@ public class RedmineDataStore extends AbstractDataStore {
         fields.put("tracker", issue.path("tracker").path("name").asText(""));
         fields.put("state", issue.path("status").path("name").asText(""));
 
-        final Set<String> roles = new LinkedHashSet<>(
-                crawl.settings().permissionSync()
-                        ? project.readers()
+        final List<String> roles = crawl.settings().useRoles()
+                ? complete(crawl, project,
+                        project.readers()
                                 .getIssueRoles(isPrivate.asBoolean(), issue.path("author").path("id").asLong(),
-                                        issue.path("assigned_to").path("id").asLong())
-                        : getConfigRoles(crawl));
-        store(crawl, fields, complete(crawl, project, roles, isPrivate.asBoolean()));
+                                        issue.path("assigned_to").path("id").asLong()),
+                        isPrivate.asBoolean())
+                : List.of();
+        store(crawl, fields, roles);
     }
 
     private void crawlWiki(final Crawl crawl, final Project project) {
@@ -264,9 +289,8 @@ public class RedmineDataStore extends AbstractDataStore {
         if (!index.isArray()) {
             throw new DataStoreException("Redmine did not return the wiki pages of " + project.identifier() + ".");
         }
-        final Set<String> roles =
-                new LinkedHashSet<>(crawl.settings().permissionSync() ? project.readers().getWikiRoles() : getConfigRoles(crawl));
-        final List<String> completed = complete(crawl, project, roles, false);
+        final List<String> roles =
+                crawl.settings().useRoles() ? complete(crawl, project, project.readers().getWikiRoles(), false) : List.of();
         for (final JsonNode entry : index) {
             checkAlive();
             final String title = entry.path("title").asText();
@@ -278,22 +302,17 @@ public class RedmineDataStore extends AbstractDataStore {
             final Map<String, Object> fields = newFields(project, TYPE_WIKI, crawl.client().getUrl() + path + encoded, page);
             fields.put("title", page.path("title").asText(title));
             fields.put("content", page.path("text").asText());
-            store(crawl, fields, completed);
+            store(crawl, fields, roles);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static List<String> getConfigRoles(final Crawl crawl) {
-        return crawl.defaultDataMap().get(ComponentUtil.getFessConfig().getIndexFieldRole()) instanceof final List<?> roles
-                ? (List<String>) roles
-                : List.of();
-    }
-
     /** Adds the configured permissions to the roles from Redmine. */
-    private static List<String> complete(final Crawl crawl, final Project project, final Set<String> roles, final boolean isPrivate) {
+    private static List<String> complete(final Crawl crawl, final Project project, final List<String> readers, final boolean isPrivate) {
+        final Set<String> roles = new LinkedHashSet<>(readers);
         roles.addAll(crawl.settings().defaultRoles());
+        roles.addAll(getConfigRoles(crawl.defaultDataMap()));
         // a project can give non-members and anonymous users other roles than the usual ones
-        if (crawl.settings().permissionSync() && project.isPublic() && !isPrivate && !project.readers().hasBuiltinGroup()) {
+        if (project.isPublic() && !isPrivate && !project.readers().hasBuiltinGroup()) {
             roles.addAll(crawl.settings().publicRoles());
         }
         return List.copyOf(roles);
@@ -317,7 +336,9 @@ public class RedmineDataStore extends AbstractDataStore {
         final Map<String, Object> dataMap = new HashMap<>(crawl.defaultDataMap());
         try {
             crawlerStatsHelper.begin(statsKey);
-            dataMap.put(ComponentUtil.getFessConfig().getIndexFieldRole(), new ArrayList<>(roles));
+            if (crawl.settings().useRoles()) {
+                fields.put("roles", new ArrayList<>(roles));
+            }
             final Map<String, Object> resultMap = new LinkedHashMap<>(crawl.paramMap().asMap());
             resultMap.computeIfPresent(RedmineClient.API_KEY_PARAM, (k, v) -> null);
             resultMap.put("redmine", fields);
@@ -355,7 +376,7 @@ public class RedmineDataStore extends AbstractDataStore {
         }
     }
 
-    private Settings readSettings(final DataStoreParams paramMap) {
+    private Settings readSettings(final DataStoreParams paramMap, final boolean useRoles) {
         final List<String> content = split(paramMap.getAsString(CONTENT_PARAM, "issues,wiki"));
         if (content.isEmpty() || !List.of("issues", "wiki").containsAll(content)) {
             throw new DataStoreException(CONTENT_PARAM + " accepts issues and wiki.");
@@ -366,31 +387,17 @@ public class RedmineDataStore extends AbstractDataStore {
                 throw new DataStoreException(PROJECTS_PARAM + " takes project identifiers: " + project);
             }
         }
-        final boolean permissionSync = isPermissionSync(paramMap.getAsString(PERMISSION_SYNC_PARAM));
         RedmineReaders.UserName userName = null;
-        if (permissionSync) {
+        if (useRoles) {
             final String value = paramMap.getAsString(USER_NAME_PARAM, StringUtil.EMPTY).trim();
             userName = Arrays.stream(RedmineReaders.UserName.values())
                     .filter(v -> v.name().equalsIgnoreCase(value))
                     .findFirst()
-                    .orElseThrow(() -> new DataStoreException(USER_NAME_PARAM + " is required when " + PERMISSION_SYNC_PARAM
-                            + " is true: login or mail, whichever names your Fess users."));
+                    .orElseThrow(() -> new DataStoreException(USER_NAME_PARAM + " is required when a script uses " + ROLES_VALUE
+                            + ": login or mail, whichever names your Fess users."));
         }
-        final List<String> defaultRoles = toRoles(paramMap, DEFAULT_PERMISSIONS_PARAM);
-        if (permissionSync) {
-            final List<String> guestRoles = ComponentUtil.getFessConfig().getSearchGuestRoleList();
-            if (defaultRoles.stream().anyMatch(guestRoles::contains)) {
-                throw new DataStoreException(DEFAULT_PERMISSIONS_PARAM + " would make private projects public. Use "
-                        + PUBLIC_PERMISSIONS_PARAM + " for the public ones.");
-            }
-        }
-        return new Settings(content.contains("issues"), content.contains("wiki"), permissionSync, userName, defaultRoles,
-                toRoles(paramMap, PUBLIC_PERMISSIONS_PARAM), projects);
-    }
-
-    /** Only an explicit {@code false} turns permission sync off. */
-    private static boolean isPermissionSync(final String value) {
-        return value == null || !Constants.FALSE.equalsIgnoreCase(value.trim());
+        return new Settings(content.contains("issues"), content.contains("wiki"), useRoles, userName,
+                toRoles(paramMap, DEFAULT_PERMISSIONS_PARAM), toRoles(paramMap, PUBLIC_PERMISSIONS_PARAM), projects);
     }
 
     private static List<String> toRoles(final DataStoreParams paramMap, final String name) {
