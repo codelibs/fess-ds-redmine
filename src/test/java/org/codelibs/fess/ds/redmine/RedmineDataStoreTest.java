@@ -167,14 +167,22 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
     }
 
     private void crawl(final DataStoreParams paramMap) {
+        crawl(paramMap, "redmine.roles", "Rconfig");
+    }
+
+    /** Crawls with a {@code role} script, or without one when it is null, and with a Permissions field. */
+    private void crawl(final DataStoreParams paramMap, final String roleScript, final String... permissions) {
         final Map<String, String> scriptMap = new LinkedHashMap<>();
+        if (roleScript != null) {
+            scriptMap.put(ROLE, roleScript);
+        }
         scriptMap.put("url", "redmine.url");
         scriptMap.put("title", "redmine.title");
         scriptMap.put("content", "redmine.content");
         scriptMap.put("type", "redmine.type");
         scriptMap.put("secret", "api_key");
         final Map<String, Object> defaultDataMap = new HashMap<>();
-        defaultDataMap.put(ROLE, List.of("Rconfig"));
+        defaultDataMap.put(ROLE, List.of(permissions));
         dataStore.storeData(new DataConfig(), callback, paramMap, scriptMap, defaultDataMap);
     }
 
@@ -332,13 +340,13 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
         crawl(params());
 
         // the locked user, the outsider author and the wiki-only member never appear
-        assertEquals(List.of("1alice", "1dave", "1eve"), roles("/issues/1"));
-        assertEquals(List.of("1dave"), roles("/issues/2"));
-        assertEquals(List.of("1alice", "1dave"), roles("/issues/3"));
-        assertEquals(List.of("1bob", "1dave"), roles("/issues/4"));
-        assertEquals(List.of("1dave", "1eve"), roles("/issues/5"));
-        assertEquals(List.of("1dave"), roles("/issues/6"));
-        assertEquals(List.of("1alice", "1bob", "1dave", "1eve", "1ivan"), roles("/wiki/Wiki"));
+        assertEquals(List.of("1alice", "1dave", "1eve", "Rconfig"), roles("/issues/1"));
+        assertEquals(List.of("1dave", "Rconfig"), roles("/issues/2"));
+        assertEquals(List.of("1alice", "1dave", "Rconfig"), roles("/issues/3"));
+        assertEquals(List.of("1bob", "1dave", "Rconfig"), roles("/issues/4"));
+        assertEquals(List.of("1dave", "1eve", "Rconfig"), roles("/issues/5"));
+        assertEquals(List.of("1dave", "Rconfig"), roles("/issues/6"));
+        assertEquals(List.of("1alice", "1bob", "1dave", "1eve", "1ivan", "Rconfig"), roles("/wiki/Wiki"));
     }
 
     @Test
@@ -349,8 +357,8 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
         crawl(params());
 
-        assertEquals(List.of("1eve"), roles("/issues/1"));
-        assertEquals(List.of("1alice", "1eve"), roles("/issues/2"));
+        assertEquals(List.of("1eve", "Rconfig"), roles("/issues/1"));
+        assertEquals(List.of("1alice", "1eve", "Rconfig"), roles("/issues/2"));
     }
 
     @Test
@@ -360,7 +368,7 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
         crawl(params("user_name", "mail"));
 
-        assertEquals(List.of("1alice@example.com"), roles("/issues/1"));
+        assertEquals(List.of("1alice@example.com", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -380,9 +388,9 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
         crawl(params("public_permissions", "{role}guest", "default_permissions", "{group}audit"));
 
-        assertEquals(List.of("1dave", "2audit", "Rguest"), roles("/issues/1"));
-        assertEquals(List.of("1dave", "2audit"), roles("/issues/2"));
-        assertEquals(List.of("1dave", "2audit", "Rguest"), roles("/wiki/Wiki"));
+        assertEquals(List.of("1dave", "2audit", "Rconfig", "Rguest"), roles("/issues/1"));
+        assertEquals(List.of("1dave", "2audit", "Rconfig"), roles("/issues/2"));
+        assertEquals(List.of("1dave", "2audit", "Rconfig", "Rguest"), roles("/wiki/Wiki"));
     }
 
     @Test
@@ -393,7 +401,7 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
         crawl(params());
 
-        assertEquals(List.of("1dave"), roles("/issues/1"));
+        assertEquals(List.of("1dave", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -405,28 +413,95 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
             crawl(params("public_permissions", "{role}guest"));
 
-            assertEquals(List.of("1dave"), roles("/issues/1"));
-            assertEquals(List.of("1dave"), roles("/wiki/Wiki"));
+            assertEquals(List.of("1dave", "Rconfig"), roles("/issues/1"));
+            assertEquals(List.of("1dave", "Rconfig"), roles("/wiki/Wiki"));
         }
     }
 
     @Test
-    public void test_defaultPermissionsCannotGrantTheGuestRole() {
+    public void test_aPrivateIssueWithoutReadersGetsOnlyTheOtherPermissions() {
         defaultRoutes();
+        members(member("user", ALICE, OWN));
+        issues(issue(1, 1, GINA, 0, true));
 
-        assertTrue(fails(params("default_permissions", "{role}guest")).contains("default_permissions"));
-        assertEquals(0, callback.size());
+        crawl(params(), "redmine.roles");
+        assertEquals(List.of(), roles("/issues/1"));
+
+        callback.getDataMaps().clear();
+        crawl(params());
+        assertEquals(List.of("Rconfig"), roles("/issues/1"));
     }
 
     @Test
-    public void test_withoutPermissionSyncTheConfiguredRolesAreUsed() {
+    public void test_withoutARoleReferenceOnlyThePermissionsFieldApplies() {
         defaultRoutes();
+        server.json("/projects.json", list("projects", project(1, "app", true, BOTH)));
 
-        crawl(params("permission_sync", "false", "user_name", ""));
+        crawl(params("user_name", "", "default_permissions", "{group}audit", "public_permissions", "{role}guest"), null, "Rconfig");
 
         assertEquals(List.of("Rconfig"), roles("/issues/1"));
+        assertEquals(List.of("Rconfig"), roles("/wiki/Wiki"));
         assertEquals(0, server.count("/users.json"));
+        assertEquals(0, server.count("/groups.json"));
         assertEquals(0, server.count("/projects/1/memberships.json"));
+    }
+
+    @Test
+    public void test_thereIsNoSwitchBesideTheScript() {
+        defaultRoutes();
+
+        crawl(params("permission_sync", "false", "content", "issues"));
+
+        assertEquals(List.of("1alice", "1dave", "1eve", "Rconfig"), roles("/issues/1"));
+    }
+
+    @Test
+    public void test_guestInDefaultPermissionsIsWarnedAbout() {
+        defaultRoutes();
+        members(member("user", DAVE, ALL));
+
+        final List<String> warnings = warnings(() -> crawl(params("default_permissions", "{role}guest")));
+
+        assertEquals(List.of("1dave", "Rconfig", "Rguest"), roles("/issues/1"));
+        assertEquals(warnings.toString(), 1, guestWarnings(warnings));
+    }
+
+    @Test
+    public void test_guestInThePermissionsFieldIsWarnedAboutOncePerCrawl() {
+        defaultRoutes();
+        members(member("user", DAVE, ALL));
+
+        final List<String> warnings = warnings(() -> crawl(params(), "redmine.roles", "Rguest"));
+
+        assertEquals(List.of("1dave", "Rguest"), roles("/issues/1"));
+        assertEquals(warnings.toString(), 1, guestWarnings(warnings));
+    }
+
+    @Test
+    public void test_noGuestWarningForPublicPermissionsOrWithoutARoleReference() {
+        defaultRoutes();
+        server.json("/projects.json", list("projects", project(1, "app", true, BOTH)));
+
+        final List<String> warnings = warnings(() -> {
+            crawl(params("public_permissions", "{role}guest"));
+            crawl(params("default_permissions", "{role}guest"), null, "Rguest");
+        });
+
+        assertEquals(warnings.toString(), 0, guestWarnings(warnings));
+    }
+
+    private List<String> warnings(final Runnable runnable) {
+        final TestLogAppender appender = TestLogAppender.attachTo(RedmineDataStore.class);
+        try {
+            runnable.run();
+            return appender.warnings();
+        } finally {
+            appender.detach();
+        }
+    }
+
+    private static long guestWarnings(final List<String> warnings) {
+        return warnings.stream().filter(message -> message.contains("guest role")).count();
     }
 
     @Test
@@ -563,15 +638,17 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
     }
 
     @Test
-    public void test_keepExpiresDocsIsOffWhilePermissionsAreSynced() {
-        assertEquals("false", keepExpiresDocs("user_name=login"));
-        assertNull(keepExpiresDocs("permission_sync=false"));
-        assertEquals("true", keepExpiresDocs("keep_expires_docs=true"));
+    public void test_keepExpiresDocsIsOffWhileTheRolesAreUsed() {
+        assertEquals("false", keepExpiresDocs("user_name=login", "role=redmine.roles"));
+        assertNull("no reference", keepExpiresDocs("user_name=login", "url=redmine.url"));
+        assertNull("no script", keepExpiresDocs("user_name=login", ""));
+        assertEquals("true", keepExpiresDocs("keep_expires_docs=true", "role=redmine.roles"));
     }
 
-    private String keepExpiresDocs(final String handlerParameter) {
+    private String keepExpiresDocs(final String handlerParameter, final String handlerScript) {
         final DataConfig dataConfig = new DataConfig();
         dataConfig.setHandlerParameter(handlerParameter);
+        dataConfig.setHandlerScript(handlerScript);
         dataConfig.setBoost(1.0f);
         final RedmineDataStore store = new RedmineDataStore() {
             @Override

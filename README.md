@@ -9,7 +9,7 @@ Redmine Data Store for Fess
 ## Overview
 
 Redmine Data Store is an extension for Fess Data Store Crawling. It indexes the issues and wiki
-pages of Redmine projects, and limits each document to the project members who may see it.
+pages of Redmine projects, and can limit each document to the project members who may see it.
 
 It needs Fess 15.11 or later: an older Fess removes the documents of earlier crawls when a crawl
 fails. It is tested with Redmine 6.1.
@@ -44,6 +44,7 @@ title=redmine.title
 content=redmine.content
 digest=redmine.content
 last_modified=redmine.updated
+role=redmine.roles
 ```
 
 ### Script fields
@@ -58,6 +59,7 @@ last_modified=redmine.updated
 | `redmine.author` | The name of the author. |
 | `redmine.created`, `redmine.updated` | Dates. |
 | `redmine.number`, `redmine.tracker`, `redmine.state` | Issues. |
+| `redmine.roles` | The roles of those who may see the document; see [Permissions](#permissions). |
 
 ## Parameters
 
@@ -67,10 +69,9 @@ last_modified=redmine.updated
 | `api_key` | The API key of an administrator. | |
 | `projects` | Comma-separated project identifiers. Empty means every project which is not archived. Subprojects are not implied: list them too. | |
 | `content` | Any of `issues`, `wiki`. | `issues,wiki` |
-| `permission_sync` | Whether the roles come from Redmine. | `true` |
-| `user_name` | What a Fess user is called: `login` or `mail`. Required while `permission_sync` is on. | |
-| `default_permissions` | Permissions such as `{role}admin`, added to every document. | |
-| `public_permissions` | Permissions added to the documents of public projects, such as `{role}guest`. | |
+| `user_name` | What a Fess user is called: `login` or `mail`. Required when a script uses `redmine.roles`. | |
+| `default_permissions` | Permissions such as `{role}admin`, added to `redmine.roles`. | |
+| `public_permissions` | Permissions added to `redmine.roles` of public projects, such as `{role}guest`. | |
 | `max_retry_count` | Retries of a failed request. | `3` |
 | `connection_timeout`, `read_timeout` | Milliseconds. | `10000`, `30000` |
 
@@ -86,9 +87,29 @@ last_modified=redmine.updated
 
 ## Permissions
 
-With `permission_sync` on, the roles of a document are the users who are members of its project and
-whose role there allows seeing it. The **Permissions** field of the data config is not applied, and
-there are no group roles.
+The plugin offers who may see a document as `redmine.roles`, and the script decides whether to use it:
+
+```
+role=redmine.roles
+```
+
+`redmine.roles` holds:
+
+- the users who are members of the project of the document and whose role there allows seeing it;
+- `default_permissions`;
+- the **Permissions** field of the data config;
+- `public_permissions`, for a public project (see below).
+
+There are no group roles.
+
+**Remove `{role}guest` from the Permissions field.** A new data config has it by default, and it is
+added to `redmine.roles` like the rest of the field, so private content, private issues included, is
+searchable by everyone until it is removed. A crawl logs a warning when the field or
+`default_permissions` holds a guest role.
+
+Without a script value which refers to `redmine.roles`, a document has just the **Permissions** field:
+no member is looked up, `user_name` is not needed, and `default_permissions` and `public_permissions`
+have no effect. Private issues are then found by whoever that field names.
 
 | Document | Who gets a role |
 | --- | --- |
@@ -102,12 +123,13 @@ Locked users get no role. `user_name` says which name of a Redmine user matches 
 | `mail` | The email address of the account | Use it where Fess users are named by their address. |
 | `login` | The Redmine login | Only where the accounts of Redmine and Fess come from the same directory. A Redmine with self-registration lets people choose their login, which can then equal the name of another person in Fess. |
 
-Names are lowercased. `default_permissions` must not grant the guest role.
+Names are lowercased. Use `public_permissions`, not `default_permissions`, for what only public
+projects should grant.
 
 ### Public projects
 
-Without `public_permissions`, the documents of a public project are found by its members only.
-Setting it is your statement that **everyone it names may view the issues and wiki of public
+Without `public_permissions`, `redmine.roles` names no one else for a public project than for a
+private one. Setting it is your statement that **everyone it names may view the issues and wiki of public
 projects**: the plugin does not check what the "Non member" and "Anonymous" roles of your Redmine
 allow. It is not added to private issues, nor to a project which lists "Non member users" or
 "Anonymous users" among its members.
@@ -116,17 +138,13 @@ allow. It is not added to private issues, nor to a project which lists "Non memb
 show public projects to signed-in users as well, add a permission they all have, such as
 `{role}guest,{group}staff`.
 
-With `permission_sync=false`, the **Permissions** field of the data config applies, plus
-`default_permissions`; `public_permissions` is not used. Private issues are then found by whoever
-those permissions name.
-
 ## Failures and revocation
 
 Every crawl reads everything. When a project, a listing, a permission lookup, an issue or a wiki page
 cannot be read, or a document cannot be indexed, the crawl fails, so Fess keeps the documents of the
 previous crawls. The crawler job still ends as `ok`; see the failure URLs and the crawler log.
 
-While `permission_sync` is on, `keep_expires_docs=false` is set unless the data config sets it, so a
+When a script uses `redmine.roles`, `keep_expires_docs=false` is set unless the data config sets it, so a
 crawl which succeeds removes the documents which were not read, including those with the roles of a
 user whose access was revoked. **While crawls fail, those documents stay searchable until they
 expire** (the cleanup period, 3 days by default), so watch the failure URLs.
