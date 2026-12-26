@@ -123,8 +123,9 @@ Locked users get no role. `user_name` says which name of a Redmine user matches 
 | `mail` | The email address of the account | Use it where Fess users are named by their address. |
 | `login` | The Redmine login | Only where the accounts of Redmine and Fess come from the same directory. A Redmine with self-registration lets people choose their login, which can then equal the name of another person in Fess. |
 
-Names are lowercased. Use `public_permissions`, not `default_permissions`, for what only public
-projects should grant.
+The role is made from the name as Redmine gives it, so it has to match the name Fess knows, case
+included. Use `public_permissions`, not `default_permissions`, for what only public projects should
+grant.
 
 ### Public projects
 

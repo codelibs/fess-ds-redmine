@@ -77,7 +77,7 @@ public class RedmineReaders {
         final List<String> guestRoles = ComponentUtil.getFessConfig().getSearchGuestRoleList();
         // locked and registered users are not listed
         client.forEach("/users.json?status=1", "users", user -> {
-            final String name = user.path(userName.name().toLowerCase(Locale.ROOT)).asText("").trim().toLowerCase(Locale.ROOT);
+            final String name = user.path(userName.name().toLowerCase(Locale.ROOT)).asText("").trim();
             // Fess drops everything up to a backslash from such a name, which would name someone else
             final String role = name.isEmpty() || name.contains("\\") ? null : systemHelper.getSearchRoleByUser(name);
             if (role == null || guestRoles.contains(role)) {

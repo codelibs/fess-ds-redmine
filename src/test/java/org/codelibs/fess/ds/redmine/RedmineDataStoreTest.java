@@ -206,7 +206,7 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
     /** One private project, one issue, one wiki page. */
     private void defaultRoutes() {
         server.json("/projects.json", list("projects", project(1, "app", false, BOTH)));
-        server.json("/users.json", list("users", user(ALICE, "Alice"), user(BOB, "bob"), user(DAVE, "dave"), user(EVE, "eve"),
+        server.json("/users.json", list("users", user(ALICE, "alice"), user(BOB, "bob"), user(DAVE, "dave"), user(EVE, "eve"),
                 user(GINA, "gina"), user(IVAN, "ivan")));
         server.json("/groups.json", "{\"groups\":[{\"id\":" + DEVS + ",\"name\":\"devs\"}]}");
         server.json("/groups/" + DEVS + ".json", group(DEVS, EVE, LOCKED));
@@ -368,7 +368,22 @@ public class RedmineDataStoreTest extends UnitDsTestCase {
 
         crawl(params("user_name", "mail"));
 
-        assertEquals(List.of("1alice@example.com", "Rconfig"), roles("/issues/1"));
+        assertEquals(List.of("1alice@Example.com", "Rconfig"), roles("/issues/1"));
+    }
+
+    @Test
+    public void test_namesKeepTheirCase() {
+        defaultRoutes();
+        server.json("/users.json", list("users", user(ALICE, "Alice.Smith")));
+        server.json("/groups/" + DEVS + ".json", group(DEVS));
+        members(member("user", ALICE, ALL));
+
+        crawl(params("content", "issues"));
+        assertEquals(List.of("1Alice.Smith", "Rconfig"), roles("/issues/1"));
+
+        callback.getDataMaps().clear();
+        crawl(params("user_name", "mail", "content", "issues"));
+        assertEquals(List.of("1Alice.Smith@Example.com", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
